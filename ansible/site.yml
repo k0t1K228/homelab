@@ -1,0 +1,68 @@
+- name: Подготовка всех узлов
+  hosts: k3s
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Дождаться SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Дождаться cloud-init
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+
+    - name: Скачать установщик k3s
+      ansible.builtin.get_url:
+        url: https://get.k3s.io
+        dest: /usr/local/bin/k3s-install.sh
+        mode: "0755"
+
+- name: Сервер k3s
+  hosts: server
+  become: true
+  tasks:
+    - name: Установить сервер
+      ansible.builtin.command: /usr/local/bin/k3s-install.sh server
+      environment:
+        INSTALL_K3S_VERSION: "{{ k3s_version }}"
+      args:
+        creates: /usr/local/bin/k3s
+
+    - name: Прочитать токен для агентов
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/k3s/server/node-token
+      register: node_token
+      no_log: true
+
+- name: Агенты k3s
+  hosts: agents
+  become: true
+  tasks:
+    - name: Присоединить агента
+      ansible.builtin.command: /usr/local/bin/k3s-install.sh agent
+      environment:
+        INSTALL_K3S_VERSION: "{{ k3s_version }}"
+        K3S_URL: "https://{{ hostvars[groups['server'][0]].ansible_host }}:6443"
+        K3S_TOKEN: "{{ hostvars[groups['server'][0]].node_token.content | b64decode | trim }}"
+      args:
+        creates: /usr/local/bin/k3s
+      no_log: true
+
+- name: Забрать kubeconfig
+  hosts: server
+  become: true
+  tasks:
+    - name: Прочитать kubeconfig
+      ansible.builtin.slurp:
+        src: /etc/rancher/k3s/k3s.yaml
+      register: kubeconfig
+      no_log: true
+
+    - name: Сохранить на ноутбуке
+      ansible.builtin.copy:
+        content: "{{ kubeconfig.content | b64decode | replace('127.0.0.1', ansible_host) }}"
+        dest: "{{ lookup('env', 'HOME') }}/.kube/homelab.yaml"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      no_log: true
