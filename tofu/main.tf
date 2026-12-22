@@ -11,7 +11,25 @@ provider "libvirt" {
   uri = "qemu:///system"
 }
 
-# 1. Базовый образ Ubuntu, скачивается один раз
+locals {
+  gateway = "10.17.3.1"
+
+  nodes = {
+    server = { ip = "10.17.3.11", memory = 3072 }
+    agent1 = { ip = "10.17.3.12", memory = 2048 }
+    agent2 = { ip = "10.17.3.13", memory = 2048 }
+  }
+
+  ssh_key = trimspace(file(pathexpand("~/.ssh/id_ed25519.pub")))
+}
+
+resource "libvirt_network" "k3s" {
+  name      = "k3s"
+  autostart = true
+  forward   = { mode = "nat" }
+  ips       = [{ address = local.gateway, netmask = "255.255.255.0" }]
+}
+
 resource "libvirt_volume" "base" {
   name   = "noble-base.qcow2"
   pool   = "homelab"
@@ -23,9 +41,10 @@ resource "libvirt_volume" "base" {
   }
 }
 
-# 2. Диск ВМ: хранит только отличия от базового образа
 resource "libvirt_volume" "disk" {
-  name     = "node1.qcow2"
+  for_each = local.nodes
+
+  name     = "k3s-${each.key}.qcow2"
   pool     = "homelab"
   capacity = 10737418240 # 10 ГиБ
   target   = { format = { type = "qcow2" } }
@@ -35,9 +54,10 @@ resource "libvirt_volume" "disk" {
   }
 }
 
-# 3. cloud-init: пользователь, SSH-ключ, сеть
 resource "libvirt_cloudinit_disk" "init" {
-  name = "node1-init"
+  for_each = local.nodes
+
+  name = "k3s-${each.key}-init"
 
   user_data = <<-EOF
     #cloud-config
@@ -46,12 +66,12 @@ resource "libvirt_cloudinit_disk" "init" {
         sudo: ALL=(ALL) NOPASSWD:ALL
         shell: /bin/bash
         ssh_authorized_keys:
-          - ${trimspace(file(pathexpand("~/.ssh/id_ed25519.pub")))}
+          - ${local.ssh_key}
   EOF
 
   meta_data = <<-EOF
-    instance-id: node1
-    local-hostname: node1
+    instance-id: k3s-${each.key}
+    local-hostname: k3s-${each.key}
   EOF
 
   network_config = <<-EOF
@@ -60,24 +80,33 @@ resource "libvirt_cloudinit_disk" "init" {
       primary:
         match:
           name: "en*"
-        dhcp4: true
+        dhcp4: false
+        addresses: [${each.value.ip}/24]
+        routes:
+          - to: default
+            via: ${local.gateway}
+        nameservers:
+          addresses: [${local.gateway}]
   EOF
 }
 
 resource "libvirt_volume" "init" {
-  name = "node1-init.iso"
+  for_each = local.nodes
+
+  name = "k3s-${each.key}-init.iso"
   pool = "homelab"
   create = {
-    content = { url = libvirt_cloudinit_disk.init.path }
+    content = { url = libvirt_cloudinit_disk.init[each.key].path }
   }
 }
 
-# 4. Виртуальная машина
 resource "libvirt_domain" "node" {
-  name        = "node1"
+  for_each = local.nodes
+
+  name        = "k3s-${each.key}"
   type        = "kvm"
   vcpu        = 2
-  memory      = 2048
+  memory      = each.value.memory
   memory_unit = "MiB"
   running     = true
 
@@ -88,22 +117,21 @@ resource "libvirt_domain" "node" {
   devices = {
     disks = [
       {
-        source = { volume = { pool = "homelab", volume = libvirt_volume.disk.name } }
+        source = { volume = { pool = "homelab", volume = libvirt_volume.disk[each.key].name } }
         target = { dev = "vda", bus = "virtio" }
         driver = { type = "qcow2" }
       },
       {
         device = "cdrom"
-        source = { volume = { pool = "homelab", volume = libvirt_volume.init.name } }
+        source = { volume = { pool = "homelab", volume = libvirt_volume.init[each.key].name } }
         target = { dev = "sda", bus = "sata" }
       }
     ]
 
     interfaces = [
       {
-        model       = { type = "virtio" }
-        source      = { network = { network = "default" } }
-        wait_for_ip = { source = "lease", timeout = 300 }
+        model  = { type = "virtio" }
+        source = { network = { network = libvirt_network.k3s.name } }
       }
     ]
 
@@ -112,12 +140,6 @@ resource "libvirt_domain" "node" {
   }
 }
 
-# 5. IP-адрес ВМ
-data "libvirt_domain_interface_addresses" "node" {
-  domain = libvirt_domain.node.name
-  source = "lease"
-}
-
-output "ip" {
-  value = data.libvirt_domain_interface_addresses.node.interfaces[0].addrs[0].addr
+output "nodes" {
+  value = { for name, node in local.nodes : name => node.ip }
 }
