@@ -17,7 +17,8 @@ helm upgrade --install shortlink "$K8S_DEMO/charts/shortlink" \
   -f "$K8S_DEMO/releases/shortlink.yaml" \
   --set route.enabled=false \
   --set monitoring.enabled=false \
-  --set baseUrl=http://10.17.3.11 \ --set database.instances=2
+  --set baseUrl=http://10.17.3.11 \
+  --set database.instances=2
 
 kubectl apply -f k8s/ingress.yaml
 kubectl apply -f k8s/traefik.yaml
